@@ -1,603 +1,1163 @@
 import os
+import re
+import io
 import time
+import json
+import base64
 import logging
+import asyncio
+from datetime import datetime, timezone
+from urllib.parse import quote
+
 import httpx
 import aiosqlite
-import base64
-import io
-import re
-from datetime import datetime
-from telegram import Update, BotCommand, LabeledPrice, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import (
+    Update, BotCommand, LabeledPrice,
+    InlineKeyboardButton, InlineKeyboardMarkup
+)
 from telegram.ext import (
-    Application, CommandHandler, MessageHandler, filters, ContextTypes,
-    PreCheckoutQueryHandler, CallbackQueryHandler
+    Application, CommandHandler, MessageHandler, filters,
+    ContextTypes, PreCheckoutQueryHandler, CallbackQueryHandler
 )
 
 try:
     from pypdf import PdfReader
+except ImportError:
+    PdfReader = None
+
+try:
     from docx import Document
-    from pptx import Presentation
+except ImportError:
+    Document = None
+
+try:
     import openpyxl
-except ImportError as e:
-    logging.error(f"Missing library: {e}")
+except ImportError:
+    openpyxl = None
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
-log = logging.getLogger("ai_studio_bot")
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN")
-GROQ_API_KEY = os.environ.get("OPENROUTER_API_KEY")
-GH_GIST_TOKEN = os.environ.get("GH_GIST_TOKEN", "")
-ADMIN_ID = int(os.environ.get("ADMIN_ID", "7112513322")) 
-DB_PATH = os.getenv("DB_PATH", "/tmp/bot.sqlite3")
+# -------------------- CONFIG --------------------
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+# Keep the environment variable name you already configured.
+API_KEY = (
+    os.getenv("OPENROUTER_API_KEY")
+    or os.getenv("GROQ_API_KEY")
+    or ""
+).strip()
 
-# ثوابت
-MODEL = "openai/gpt-oss-120b"
-FREE_MSG_LIMIT = 100
-FREE_FILE_LIMIT = 15
-VIP_PRICE_STARS = 50
-VIP_PRICE_CASH = 50
+API_BASE_URL = os.getenv(
+    "AI_API_BASE_URL",
+    "https://api.groq.com/openai/v1"
+).rstrip("/")
 
-SYSTEM_PROMPT = (
-    "أنت مساعد ذكي اسمك 'AI Studio'. صاحبك ومصممك هو حساب التليجرام @tumej. "
-    "أنت بوت محترف ومتقدم جداً. أجب بالعربية بوضوح، وكن مفيداً، دقيقاً، ومختصراً. "
-    "ممنوع تماماً أن تقول (انسخ النص التالي) أو (لا أستطيع). "
-    "إذا طلب منك المستخدم كود أو مقال طويل، ضعه في بلوك كود ```text ... ``` فقط."
+CHAT_MODEL = os.getenv("CHAT_MODEL", "openai/gpt-oss-120b")
+VISION_MODEL = os.getenv(
+    "VISION_MODEL",
+    "meta-llama/llama-4-scout-17b-16e-instruct"
+)
+ADMIN_ID = int(os.getenv("ADMIN_ID", "7112513322"))
+DB_PATH = os.getenv("DB_PATH", "ai_studio.sqlite3")
+FREE_MSG_LIMIT = int(os.getenv("FREE_MSG_LIMIT", "30"))
+FREE_FILE_LIMIT = int(os.getenv("FREE_FILE_LIMIT", "5"))
+MAX_FILE_MB = int(os.getenv("MAX_FILE_MB", "15"))
+HISTORY_LIMIT = 20
+SYSTEM_PROMPT = os.getenv(
+    "SYSTEM_PROMPT",
+    "أنت AI Studio، مساعد ذكي مفيد. أجب بالعربية افتراضياً، "
+    "واشرح بوضوح. عند كتابة الأكواد استخدم كتل Markdown، "
+    "ولا تدّع تنفيذ شيء لم تنفذه."
 )
 
+PRO_TIERS = {
+    "daily": {"name": "VIP يومي", "hours": 24, "stars": 20},
+    "weekly": {"name": "VIP أسبوعي", "hours": 168, "stars": 100},
+    "monthly": {"name": "VIP شهري", "hours": 720, "stars": 300},
+}
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+)
+log = logging.getLogger("ai-studio")
+
+
+# -------------------- DATABASE --------------------
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS messages (
- id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, role TEXT, content TEXT, ts INTEGER);
-CREATE TABLE IF NOT EXISTS usage (
- user_id INTEGER, day TEXT, msg_count INTEGER DEFAULT 0, file_count INTEGER DEFAULT 0, PRIMARY KEY(user_id, day));
 CREATE TABLE IF NOT EXISTS users (
- user_id INTEGER PRIMARY KEY, first_name TEXT, vip_until INTEGER DEFAULT 0);
-CREATE TABLE IF NOT EXISTS support_cooldown (
- user_id INTEGER PRIMARY KEY, last_time INTEGER DEFAULT 0);
+    user_id INTEGER PRIMARY KEY,
+    first_name TEXT,
+    vip_until INTEGER NOT NULL DEFAULT 0,
+    vip_tier TEXT,
+    credits INTEGER NOT NULL DEFAULT 0,
+    last_gift INTEGER NOT NULL DEFAULT 0,
+    referrals INTEGER NOT NULL DEFAULT 0,
+    referred_by INTEGER
+);
+CREATE TABLE IF NOT EXISTS usage (
+    user_id INTEGER NOT NULL,
+    day TEXT NOT NULL,
+    msg_count INTEGER NOT NULL DEFAULT 0,
+    file_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(user_id, day)
+);
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    ts INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_messages_user_id ON messages(user_id, id);
 CREATE TABLE IF NOT EXISTS banned_users (
- user_id INTEGER PRIMARY KEY);
+    user_id INTEGER PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS support_cooldown (
+    user_id INTEGER PRIMARY KEY,
+    last_time INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS pending_payments (
+    payload TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    tier TEXT NOT NULL,
+    amount INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS payments (
+    charge_id TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    tier TEXT NOT NULL,
+    amount INTEGER NOT NULL,
+    paid_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS commands_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER,
+    command TEXT,
+    ts INTEGER
+);
 """
 
-# ----------------- قاعدة البيانات -----------------
+
 async def init_db():
+    folder = os.path.dirname(os.path.abspath(DB_PATH))
+    os.makedirs(folder, exist_ok=True)
     async with aiosqlite.connect(DB_PATH) as db:
         await db.executescript(SCHEMA)
         await db.commit()
 
-async def get_user(uid):
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("SELECT vip_until, first_name FROM users WHERE user_id=?", (uid,)) as cur:
-            row = await cur.fetchone()
-            return row if row else (0, "")
+
+def today_key():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
 
 async def update_user(uid, name=None):
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("INSERT OR IGNORE INTO users (user_id, first_name) VALUES (?, ?)", (uid, name))
+        await db.execute(
+            "INSERT OR IGNORE INTO users(user_id, first_name) VALUES(?, ?)",
+            (uid, name or "مستخدم")
+        )
         if name:
-            await db.execute("UPDATE users SET first_name=? WHERE user_id=?", (name, uid))
+            await db.execute(
+                "UPDATE users SET first_name=? WHERE user_id=?",
+                (name, uid)
+            )
         await db.commit()
 
-async def set_vip(uid, days=30):
+
+async def get_user(uid):
     async with aiosqlite.connect(DB_PATH) as db:
-        vip_until = int(time.time()) + (days * 86400)
+        async with db.execute(
+            "SELECT user_id, first_name, vip_until, vip_tier, credits, "
+            "last_gift, referrals, referred_by FROM users WHERE user_id=?",
+            (uid,)
+        ) as cur:
+            return await cur.fetchone()
+
+
+async def is_banned(uid):
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT 1 FROM banned_users WHERE user_id=?", (uid,)
+        ) as cur:
+            return await cur.fetchone() is not None
+
+
+async def log_command(uid, command):
+    async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
-            "INSERT INTO users (user_id, vip_until) VALUES (?, ?) "
-            "ON CONFLICT(user_id) DO UPDATE SET vip_until=excluded.vip_until", 
-            (uid, vip_until)
+            "INSERT INTO commands_log(user_id, command, ts) VALUES(?,?,?)",
+            (uid, command, int(time.time()))
         )
         await db.commit()
 
-async def check_usage(uid):
-    day = datetime.now().strftime("%Y-%m-%d")
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("SELECT msg_count, file_count FROM usage WHERE user_id=? AND day=?", (uid, day)) as cur:
-            row = await cur.fetchone()
-            return row if row else (0, 0)
 
-async def bump_usage(uid, is_file=False):
-    day = datetime.now().strftime("%Y-%m-%d")
+async def add_vip(uid, hours, tier):
+    now = int(time.time())
     async with aiosqlite.connect(DB_PATH) as db:
-        if is_file:
-            await db.execute("INSERT INTO usage (user_id, day, file_count) VALUES (?, ?, 1) ON CONFLICT(user_id, day) DO UPDATE SET file_count = file_count + 1", (uid, day))
-        else:
-            await db.execute("INSERT INTO usage (user_id, day, msg_count) VALUES (?, ?, 1) ON CONFLICT(user_id, day) DO UPDATE SET msg_count = msg_count + 1", (uid, day))
+        await db.execute(
+            "INSERT OR IGNORE INTO users(user_id, first_name) VALUES(?,?)",
+            (uid, "مستخدم")
+        )
+        async with db.execute(
+            "SELECT vip_until FROM users WHERE user_id=?", (uid,)
+        ) as cur:
+            row = await cur.fetchone()
+        start = max(now, int(row[0] or 0))
+        until = start + int(hours * 3600)
+        await db.execute(
+            "UPDATE users SET vip_until=?, vip_tier=? WHERE user_id=?",
+            (until, tier, uid)
+        )
+        await db.commit()
+    return until
+
+
+async def get_usage(uid):
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT msg_count, file_count FROM usage WHERE user_id=? AND day=?",
+            (uid, today_key())
+        ) as cur:
+            return await cur.fetchone() or (0, 0)
+
+
+async def consume_quota(uid, kind):
+    """Return (allowed, reason). VIP bypasses daily limits."""
+    user = await get_user(uid)
+    if not user:
+        await update_user(uid)
+        user = await get_user(uid)
+
+    if user and int(user[2] or 0) > int(time.time()):
+        return True, "vip"
+
+    column = "msg_count" if kind == "message" else "file_count"
+    limit = FREE_MSG_LIMIT if kind == "message" else FREE_FILE_LIMIT
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        await db.execute(
+            "INSERT OR IGNORE INTO usage(user_id, day) VALUES(?,?)",
+            (uid, today_key())
+        )
+        async with db.execute(
+            f"SELECT {column} FROM usage WHERE user_id=? AND day=?",
+            (uid, today_key())
+        ) as cur:
+            row = await cur.fetchone()
+        count = int(row[0] or 0)
+
+        if count < limit:
+            await db.execute(
+                f"UPDATE usage SET {column}={column}+1 WHERE user_id=? AND day=?",
+                (uid, today_key())
+            )
+            await db.commit()
+            return True, "free"
+
+        # Credits can be used after the daily free allowance.
+        async with db.execute(
+            "SELECT credits FROM users WHERE user_id=?", (uid,)
+        ) as cur:
+            credit_row = await cur.fetchone()
+        credits = int(credit_row[0] or 0) if credit_row else 0
+        if credits > 0:
+            await db.execute(
+                "UPDATE users SET credits=credits-1 WHERE user_id=?", (uid,)
+            )
+            await db.commit()
+            return True, "credit"
+
+        await db.commit()
+        return False, "limit"
+
+
+async def get_history(uid):
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT role, content FROM messages WHERE user_id=? "
+            "ORDER BY id DESC LIMIT ?",
+            (uid, HISTORY_LIMIT)
+        ) as cur:
+            rows = await cur.fetchall()
+    return [{"role": role, "content": content} for role, content in reversed(rows)]
+
+
+async def save_message(uid, role, content):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "INSERT INTO messages(user_id, role, content, ts) VALUES(?,?,?,?)",
+            (uid, role, content[:20000], int(time.time()))
+        )
         await db.commit()
 
-# ----------------- الذاكرة (Gist) -----------------
-async def sync_from_gist():
-    if not GH_GIST_TOKEN: return
-    headers = {"Authorization": f"token {GH_GIST_TOKEN}"}
-    async with httpx.AsyncClient() as client:
-        if os.path.exists("/tmp/gist_id.txt"):
-            with open("/tmp/gist_id.txt", "r") as f: gist_id = f.read().strip()
-            r = await client.get(f"https://api.github.com/gists/{gist_id}", headers=headers)
-        else:
-            r = await client.post("https://api.github.com/gists", headers=headers, json={"description": "Bot DB", "public": False, "files": {"bot.sqlite3": {"content": ""}}})
-            if r.status_code in [200, 201]:
-                with open("/tmp/gist_id.txt", "w") as f: f.write(r.json()["id"])
-            else: return
-        if r.status_code == 200:
-            content = r.json()["files"]["bot.sqlite3"]["content"]
-            if content:
-                with open(DB_PATH, "wb") as f: f.write(base64.b64decode(content))
 
-async def sync_to_gist():
-    if not GH_GIST_TOKEN or not os.path.exists("/tmp/gist_id.txt") or not os.path.exists(DB_PATH): return
-    with open("/tmp/gist_id.txt", "r") as f: gist_id = f.read().strip()
-    with open(DB_PATH, "rb") as f: content = base64.b64encode(f.read()).decode()
-    headers = {"Authorization": f"token {GH_GIST_TOKEN}"}
-    async with httpx.AsyncClient() as client:
-        await client.patch(f"https://api.github.com/gists/{gist_id}", headers=headers, json={"files": {"bot.sqlite3": {"content": content}}})
+async def clear_history(uid):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM messages WHERE user_id=?", (uid,))
+        await db.commit()
 
-# ----------------- الذكاء الاصطناعي (Groq) -----------------
-async def ask_ai(messages):
-    headers = {
-        "Authorization": f"Bearer {GROQ_API_KEY}", 
-        "Content-Type": "application/json"
-    }
+
+# -------------------- AI PROVIDER --------------------
+async def ai_request(messages, model=None):
+    if not API_KEY:
+        raise RuntimeError("إعداد مفتاح خدمة الذكاء الاصطناعي غير موجود.")
     payload = {
-        "model": MODEL,
+        "model": model or CHAT_MODEL,
         "messages": [{"role": "system", "content": SYSTEM_PROMPT}, *messages],
-        "max_tokens": 2000 # رفعناه لـ 2000 عشان الموديل الجديد بيفكر
+        "max_tokens": 2500,
+        "temperature": 0.7,
     }
-    async with httpx.AsyncClient(timeout=120) as c:
-        r = await c.post("https://api.groq.com/openai/v1/chat/completions", json=payload, headers=headers)
-        if r.status_code != 200: 
-            raise RuntimeError(r.text[:200])
-        return r.json()["choices"][0]["message"]["content"]
+    headers = {
+        "Authorization": f"Bearer {API_KEY}",
+        "Content-Type": "application/json",
+    }
+    async with httpx.AsyncClient(timeout=httpx.Timeout(120.0)) as client:
+        response = await client.post(
+            f"{API_BASE_URL}/chat/completions",
+            headers=headers,
+            json=payload
+        )
+        if response.status_code >= 400:
+            log.error("AI provider returned %s: %s",
+                      response.status_code, response.text[:500])
+            raise RuntimeError(
+                f"خدمة الذكاء الاصطناعي رجعت خطأ ({response.status_code}). "
+                "راجع اسم النموذج وإعدادات الخدمة."
+            )
+        data = response.json()
+        return data["choices"][0]["message"]["content"]
 
-# ----------------- إرسال الردود -----------------
-async def send_smart_reply(update: Update, reply_text: str, status_msg):
-    try: await status_msg.delete()
-    except: pass
-    code_blocks = re.findall(r"```(?:\w+)?\n?(.*?)```", reply_text, re.DOTALL)
-    if code_blocks:
-        longest_code = max(code_blocks, key=len).strip()
-        file = io.BytesIO(longest_code.encode('utf-8'))
-        file.name = "AI_Studio_File.txt"
-        await update.message.reply_document(document=file, caption="خد الملف بتاعك اهو ✦")
-    elif len(reply_text) > 3000:
-        file = io.BytesIO(reply_text.encode('utf-8'))
-        file.name = "response.txt"
-        await update.message.reply_document(document=file, caption="الرد طويل، حمل الملف ده ✦")
-    else:
-        await update.message.reply_text(reply_text[:4000])
 
-# ----------------- الأوامر -----------------
-async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    await update_user(update.effective_user.id, update.effective_user.first_name)
-    await update.message.reply_text(
-        "أهلاً بك فى AI Studio ✦\n"
-        "أنا مساعدك الذكي، صممني حساب التليجرام @tumej مخصوص عشان أساعدك.\n\n"
-        "/vip — الاشتراك المميز\n"
-        "/profile — حسابك وإحصائياتك\n"
-        "/support — الدعم الفني\n"
-        "/help — المساعدة"
+async def analyze_photo(photo_bytes, question):
+    if not API_KEY:
+        raise RuntimeError("إعداد خدمة الذكاء الاصطناعي غير موجود.")
+    encoded = base64.b64encode(photo_bytes).decode("ascii")
+    content = [
+        {"type": "text", "text": question or "اشرح محتوى الصورة بالتفصيل."},
+        {
+            "type": "image_url",
+            "image_url": {"url": f"data:image/jpeg;base64,{encoded}"}
+        },
+    ]
+    payload = {
+        "model": VISION_MODEL,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": content},
+        ],
+        "max_tokens": 1800,
+    }
+    headers = {"Authorization": f"Bearer {API_KEY}"}
+    async with httpx.AsyncClient(timeout=httpx.Timeout(120.0)) as client:
+        response = await client.post(
+            f"{API_BASE_URL}/chat/completions",
+            headers=headers,
+            json=payload
+        )
+        if response.status_code >= 400:
+            log.error("Vision provider returned %s: %s",
+                      response.status_code, response.text[:500])
+            raise RuntimeError(
+                "تعذر تحليل الصورة. تأكد أن النموذج المحدد يدعم الصور."
+            )
+        return response.json()["choices"][0]["message"]["content"]
+
+
+async def generate_image(prompt):
+    url = (
+        "https://image.pollinations.ai/prompt/"
+        + quote(prompt[:700], safe="")
+        + "?width=1024&height=1024&nologo=true"
     )
+    async with httpx.AsyncClient(timeout=90) as client:
+        response = await client.get(url, follow_redirects=True)
+        response.raise_for_status()
+        if not response.content:
+            raise RuntimeError("خدمة الصور لم تُرجع صورة.")
+        return response.content
 
-async def help_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "الأوامر المتاحة:\n"
-        "/start — البداية\n"
-        "/vip — الاشتراك المميز\n"
-        "/profile — بروفايلك\n"
-        "/support — الدعم الفني\n"
-        "/cancel — إلغاء أي عملية\n"
-        "/help — المساعدة"
-    )
 
-async def profile(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+# -------------------- HELPERS --------------------
+async def reply_long(message, text):
+    text = text or "لم يصل رد."
+    # Telegram text message limit is 4096 characters.
+    for start in range(0, len(text), 3900):
+        await message.reply_text(text[start:start + 3900])
+
+
+async def send_ai_result(update, answer, status):
+    try:
+        await status.delete()
+    except Exception:
+        pass
+
+    # Send the answer as text, then attach code blocks as files for convenience.
+    await reply_long(update.effective_message, answer)
+    blocks = re.findall(r"```(?:[a-zA-Z0-9_+#.-]+)?\s*\n(.*?)```",
+                        answer, re.DOTALL)
+    for index, block in enumerate(blocks[:3], start=1):
+        data = io.BytesIO(block.strip().encode("utf-8"))
+        data.name = f"AI_Studio_Code_{index}.txt"
+        await update.effective_message.reply_document(
+            document=data,
+            caption="📄 نسخة من الكود"
+        )
+
+
+def image_prompt_from_text(text):
+    patterns = ("اصنع صورة", "اعمل صورة", "ارسم", "أنشئ صورة",
+                "ولد صورة", "generate image", "draw")
+    lower = text.lower()
+    for pattern in patterns:
+        pos = lower.find(pattern.lower())
+        if pos >= 0:
+            prompt = text[pos + len(pattern):].strip(" :،")
+            if prompt:
+                return prompt
+    return None
+
+
+async def private_user_allowed(update):
+    user = update.effective_user
+    if not user:
+        return False
+    if update.effective_chat and update.effective_chat.type != "private":
+        await update.effective_message.reply_text(
+            "البوت متاح حاليًا في المحادثة الخاصة فقط."
+        )
+        return False
+    if await is_banned(user.id):
+        await update.effective_message.reply_text("🚫 حسابك محظور من استخدام البوت.")
+        return False
+    await update_user(user.id, user.first_name)
+    return True
+
+
+# -------------------- USER COMMANDS --------------------
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await private_user_allowed(update):
+        return
     uid = update.effective_user.id
-    name = update.effective_user.first_name
-    await update_user(uid, name)
-    vip_until, _ = await get_user(uid)
-    msgs, files = await check_usage(uid)
-    is_vip = vip_until > time.time()
-    vip_status = "👑 VIP" if is_vip else "👤 عادي"
-    vip_days = f"\n📅 فاضلك: {max(0, (vip_until - int(time.time())) // 86400)} يوم" if is_vip else ""
-    msg_text = "بلا حدود ♾️" if is_vip else f"{msgs} / {FREE_MSG_LIMIT}"
-    file_text = "بلا حدود ♾️" if is_vip else f"{files} / {FREE_FILE_LIMIT}"
-    await update.message.reply_text(
-        f"👤 اسمك: {name}\n"
-        f"🆔 الآي دي بتاعك: `{uid}`\n"
-        f"⭐ حالتك: {vip_status}{vip_days}\n"
-        f"💬 رسايل النهاردة: {msg_text}\n"
-        f"📁 ملفات النهاردة: {file_text}",
+    await log_command(uid, "/start")
+
+    if context.args and context.args[0].startswith("ref_"):
+        try:
+            ref_id = int(context.args[0][4:])
+            if ref_id != uid:
+                async with aiosqlite.connect(DB_PATH) as db:
+                    await db.execute("BEGIN IMMEDIATE")
+                    async with db.execute(
+                        "SELECT referred_by FROM users WHERE user_id=?", (uid,)
+                    ) as cur:
+                        row = await cur.fetchone()
+                    if row and row[0] is None:
+                        async with db.execute(
+                            "SELECT 1 FROM users WHERE user_id=?", (ref_id,)
+                        ) as cur:
+                            ref_exists = await cur.fetchone()
+                        if ref_exists:
+                            await db.execute(
+                                "UPDATE users SET referred_by=? WHERE user_id=?",
+                                (ref_id, uid)
+                            )
+                            await db.execute(
+                                "UPDATE users SET referrals=referrals+1 WHERE user_id=?",
+                                (ref_id,)
+                            )
+                            await db.commit()
+                            await add_vip(ref_id, 72, "مكافأة إحالة")
+                            try:
+                                await context.bot.send_message(
+                                    ref_id,
+                                    "🎉 انضم صديق جديد من رابطك! حصلت على 3 أيام VIP."
+                                )
+                            except Exception:
+                                pass
+                        else:
+                            await db.commit()
+                    else:
+                        await db.commit()
+        except (ValueError, IndexError):
+            pass
+
+    keyboard = [
+        [InlineKeyboardButton("🤖 ابدأ المحادثة", callback_data="menu_chat"),
+         InlineKeyboardButton("👑 باقات VIP", callback_data="menu_vip")],
+        [InlineKeyboardButton("👤 حسابي", callback_data="menu_profile"),
+         InlineKeyboardButton("❓ المساعدة", callback_data="menu_help")],
+    ]
+    await update.effective_message.reply_text(
+        "أهلاً بك في AI Studio ✦\n"
+        "مساعدك الذكي للمحادثة والبرمجة وتحليل الصور والملفات.\n\n"
+        "أرسل رسالتك للبدء، أو استخدم الأزرار:",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+
+
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.effective_message.reply_text(
+        "📚 أوامر AI Studio:\n"
+        "/start - البداية\n/vip - باقات VIP\n/profile - حسابك ورصيدك\n"
+        "/gift - الهدية اليومية\n/invite - رابط الدعوة\n"
+        "/image وصف الصورة - إنشاء صورة\n/clear - مسح ذاكرة المحادثة\n"
+        "/support - التواصل مع الدعم\n/cancel - إلغاء العملية الحالية\n\n"
+        "يمكنك أيضًا إرسال صورة لتحليلها أو ملف PDF / DOCX / XLSX / TXT."
+    )
+
+
+async def profile(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await private_user_allowed(update):
+        return
+    uid = update.effective_user.id
+    user = await get_user(uid)
+    msgs, files = await get_usage(uid)
+    vip = user[2] > int(time.time())
+    vip_text = f"👑 {user[3] or 'VIP'}" if vip else "👤 مجاني"
+    remaining = ""
+    if vip:
+        days = max(0, (user[2] - int(time.time())) // 86400)
+        remaining = f"\n📅 المتبقي تقريبًا: {days} يوم"
+    await update.effective_message.reply_text(
+        f"👤 {user[1] or 'مستخدم'}\n"
+        f"🆔 `{uid}`\n"
+        f"⭐ الحالة: {vip_text}{remaining}\n"
+        f"💬 رسائل اليوم: {'غير محدود' if vip else f'{msgs}/{FREE_MSG_LIMIT}'}\n"
+        f"📁 ملفات اليوم: {'غير محدود' if vip else f'{files}/{FREE_FILE_LIMIT}'}\n"
+        f"💎 رصيد إضافي: {user[4]}\n"
+        f"🔗 الإحالات: {user[6]}",
         parse_mode="Markdown"
     )
 
-async def vip_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+
+async def vip_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await private_user_allowed(update):
+        return
     keyboard = [
-        [InlineKeyboardButton("⭐ دفع بـ 50 نجمة تليجرام", callback_data="pay_stars")],
-        [InlineKeyboardButton("💵 دفع كاش (اتصالات)", callback_data="pay_cash")]
+        [InlineKeyboardButton(
+            f"👑 {tier['name']} — {tier['stars']} ⭐",
+            callback_data=f"buy_{key}"
+        )]
+        for key, tier in PRO_TIERS.items()
     ]
-    await update.message.reply_text(
-        "👑 **اشتراك VIP لمدة 30 يوم:**\n\n"
-        "المميزات:\n✅ رسايل بلا حدود\n✅ ملفات بلا حدود\n✅ أولوية في الرد\n✅ ملفات حصرية\n\n"
-        "اختر طريقة الدفع:",
-        reply_markup=InlineKeyboardMarkup(keyboard),
-        parse_mode="Markdown"
+    await update.effective_message.reply_text(
+        "👑 اختر باقة VIP. الدفع يتم باستخدام Telegram Stars:",
+        reply_markup=InlineKeyboardMarkup(keyboard)
     )
 
-# ----------------- الدفع بالنجوم -----------------
-async def pay_stars_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    await ctx.bot.send_invoice(
-        chat_id=query.message.chat_id, title="اشتراك VIP - AI Studio",
-        description="تفعيل اشتراك VIP لمدة 30 يوم", payload="vip_30_days",
-        provider_token="", currency="XTR", prices=[LabeledPrice("اشتراك VIP", VIP_PRICE_STARS)]
-    )
 
-async def pre_checkout(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    await update.pre_checkout_query.answer(ok=True)
-
-async def successful_payment(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if update.message.successful_payment.invoice_payload != "vip_30_days": return
-    uid = update.effective_user.id
-    await set_vip(uid, 30)
-    await sync_to_gist()
-    await update.message.reply_text("🎉 ألف مبروك! تم تفعيل اشتراك VIP بنجاح لمدة 30 يوم. استمتع بكل المميزات!")
-    await ctx.bot.send_message(ADMIN_ID, f"💰 تم شراء اشتراك VIP بالنجوم!\nالمستخدم: {update.effective_user.first_name}\nID: `{uid}`", parse_mode="Markdown")
-
-# ----------------- الدفع الكاش -----------------
-async def pay_cash_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    keyboard = [
-        [InlineKeyboardButton("✅ نعم، اطلب الرقم من الإدارة", callback_data="request_cash")],
-        [InlineKeyboardButton("❌ إلغاء", callback_data="cancel_cash")]
-    ]
-    await query.message.reply_text("💵 **الدفع الكاش:**\n\nهل تريد طلب رقم الدفع من الإدارة للتحويل؟", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
-
-async def cancel_cash_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    await query.message.edit_text("❌ تم إلغاء طلب الدفع.")
-
-async def request_cash_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+async def buy_tier_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     uid = query.from_user.id
-    name = query.from_user.first_name
-    keyboard = [[
-        InlineKeyboardButton("✅ إرسال الرقم", callback_data=f"send_cash_{uid}"),
-        InlineKeyboardButton("❌ رفض", callback_data=f"reject_cash_{uid}")
-    ]]
-    await ctx.bot.send_message(chat_id=ADMIN_ID, text=f"💵 **طلب دفع كاش جديد:**\n👤 الاسم: {name}\n🆔 ID: `{uid}`\n\nهل تريد إرسال الرقم له؟", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
-    await query.message.edit_text("✅ تم إرسال طلبك للإدارة. يرجى الانتظار.")
-
-async def admin_cash_action(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    if query.from_user.id != ADMIN_ID: return
-    
-    parts = query.data.rsplit("_", 1)
-    action = parts[0]
-    uid = int(parts[1])
-    
-    if action == "send_cash":
-        ctx.user_data["waiting_to_send_number"] = uid
-        await query.message.reply_text("✍️ اكتب رقم اتصالات كاش اللي هتبعته للمستخدم:")
-        await query.message.edit_reply_markup(reply_markup=None)
-    elif action == "reject_cash":
-        await ctx.bot.send_message(uid, "❌ تم رفض طلبك. يرجى المحاولة مرة أخرى لاحقاً.")
-        await query.message.edit_text("❌ تم رفض الطلب.")
-        await query.message.edit_reply_markup(reply_markup=None)
-
-async def send_number_to_user(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    uid = ctx.user_data.get("waiting_to_send_number")
-    if not uid: return False
-    ctx.user_data["waiting_to_send_number"] = None
-    ctx.user_data[f"waiting_for_receipt_{uid}"] = True
-    await ctx.bot.send_message(uid, f"💵 **رقم الدفع (اتصالات كاش):**\n\n`{update.message.text}`\n\nمن فضلك قم بالتحويل، ثم ابعت صورة التحويل هنا.", parse_mode="Markdown")
-    await update.message.reply_text("✅ تم إرسال الرقم للمستخدم.")
-    return True
-
-# ----------------- الإيصالات -----------------
-async def handle_receipt(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-    if not ctx.user_data.get(f"waiting_for_receipt_{uid}"): return
-    
-    ctx.user_data[f"waiting_for_receipt_{uid}"] = False
-    photo = update.message.photo[-1].file_id
-    name = update.effective_user.first_name
-    keyboard = [[
-        InlineKeyboardButton("✅ قبول", callback_data=f"approve_{uid}"),
-        InlineKeyboardButton("❌ رفض", callback_data=f"reject_{uid}")
-    ]]
-    await ctx.bot.send_photo(chat_id=ADMIN_ID, photo=photo, caption=f"🧾 إيصال دفع جديد:\n👤 الاسم: {name}\n🆔 ID: `{uid}`", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
-    await update.message.reply_text("✅ تم إرسال الإيصال، يرجى الانتظار حتى يتم المراجعة.")
-
-async def admin_approval_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    if query.from_user.id != ADMIN_ID: return
-    
-    parts = query.data.rsplit("_", 1)
-    action = parts[0]
-    uid = int(parts[1])
-    
-    if action == "approve":
-        await set_vip(uid, 30)
-        await sync_to_gist()
-        await ctx.bot.send_message(uid, "🎉 ألف مبروك! تم قبول الدفع وتفعيل VIP لمدة 30 يوم. استمتع!")
-        await query.edit_message_caption(caption=f"✅ تم قبول الدفع وتفعيل VIP للمستخدم {uid}")
-    elif action == "reject":
-        await ctx.bot.send_message(uid, "❌ عذراً، تم رفض الإيصال. يرجى التأكد من التحويل والمحاولة مرة أخرى.")
-        await query.edit_message_caption(caption=f"❌ تم رفض الإيصال للمستخدم {uid}")
-
-# ----------------- الدعم -----------------
-async def support_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("SELECT last_time FROM support_cooldown WHERE user_id=?", (uid,)) as cur:
-            row = await cur.fetchone()
-            last_time = row[0] if row else 0
-    if time.time() - last_time < 7200:
-        await update.message.reply_text("⏳ عذراً، لا يمكنك إرسال طلب دعم جديد قبل مرور ساعتين من طلبك السابق.")
+    key = query.data.removeprefix("buy_")
+    tier = PRO_TIERS.get(key)
+    if not tier:
+        await query.message.reply_text("الباقة غير متاحة.")
         return
-    ctx.user_data["waiting_for_support"] = True
-    await update.message.reply_text("📝 اكتب رسالتك أو مشكلتك دلوقتى، وهتتبعت للإدارة على طول. (لو غيرت رأيك اكتب /cancel).")
 
-async def cancel_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    ctx.user_data["waiting_for_support"] = False
-    ctx.user_data["waiting_to_send_number"] = None
-    ctx.user_data["admin_reply_to"] = None
-    await update.message.reply_text("✅ تم إلغاء العملية الحالية.")
-
-async def handle_support_msg(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not ctx.user_data.get("waiting_for_support"): return
-    ctx.user_data["waiting_for_support"] = False
-    uid = update.effective_user.id
-    name = update.effective_user.first_name
-    text = update.message.text
+    payload = f"vip:{key}:{uid}:{int(time.time())}"
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("INSERT OR REPLACE INTO support_cooldown (user_id, last_time) VALUES (?, ?)", (uid, int(time.time())))
+        await db.execute(
+            "INSERT INTO pending_payments(payload,user_id,tier,amount,created_at) "
+            "VALUES(?,?,?,?,?)",
+            (payload, uid, key, tier["stars"], int(time.time()))
+        )
         await db.commit()
-    vip_until, _ = await get_user(uid)
-    is_vip = vip_until > time.time()
-    vip_tag = "👑 VIP" if is_vip else "👤 عادي"
-    keyboard = [[InlineKeyboardButton("↩️ رد على المستخدم", callback_data=f"reply_{uid}")]]
-    await ctx.bot.send_message(chat_id=ADMIN_ID, text=f"📩 رسالة دعم جديدة\n👤 الاسم: {name}\n🆔 ID: `{uid}`\n⭐ الحالة: {vip_tag}\n\n💬 الرسالة:\n{text}", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
-    await update.message.reply_text("✅ تم إرسال رسالتك للإدارة، وهيتم الرد عليك في أقرب وقت.")
 
-async def admin_reply_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    if query.from_user.id != ADMIN_ID: return
-    parts = query.data.rsplit("_", 1)
-    uid = int(parts[1])
-    ctx.user_data["admin_reply_to"] = uid
-    await query.message.reply_text("✍️ اكتب الرد اللي عايز تبعته للمستخدم دلوقتى:")
-
-async def send_admin_reply(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    uid = ctx.user_data.get("admin_reply_to")
-    if not uid: return False
-    ctx.user_data["admin_reply_to"] = None
-    await ctx.bot.send_message(uid, f"📬 **رد الإدارة على رسالتك:**\n\n{update.message.text}", parse_mode="Markdown")
-    await update.message.reply_text("✅ تم إرسال الرد للمستخدم.")
-    return True
-
-# ----------------- أوامر الأدمن -----------------
-async def admin_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID: return
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("SELECT COUNT(*) FROM users") as cur:
-            total_users = (await cur.fetchone())[0]
-        async with db.execute("SELECT COUNT(*) FROM users WHERE vip_until > ?", (int(time.time()),)) as cur:
-            vip_users = (await cur.fetchone())[0]
-        async with db.execute("SELECT COUNT(*) FROM messages") as cur:
-            total_msgs = (await cur.fetchone())[0]
-    await update.message.reply_text(
-        f"📊 **إحصائيات البوت:**\n\n"
-        f"👥 إجمالي المستخدمين: {total_users}\n"
-        f"👑 مستخدمين VIP: {vip_users}\n"
-        f"💬 إجمالي الرسائل: {total_msgs}",
-        parse_mode="Markdown"
+    await context.bot.send_invoice(
+        chat_id=uid,
+        title=f"AI Studio - {tier['name']}",
+        description=f"اشتراك {tier['name']} في AI Studio",
+        payload=payload,
+        provider_token="",
+        currency="XTR",
+        prices=[LabeledPrice(tier["name"], tier["stars"])]
     )
 
-async def admin_broadcast(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID: return
-    ctx.user_data["waiting_for_broadcast"] = True
-    await update.message.reply_text("📢 اكتب الرسالة اللي عايز تبعتها لكل المستخدمين:")
 
-async def do_broadcast(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not ctx.user_data.get("waiting_for_broadcast"): return False
-    if update.effective_user.id != ADMIN_ID: return False
-    ctx.user_data["waiting_for_broadcast"] = False
-    text = update.message.text
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("SELECT user_id FROM users") as cur:
-            users = await cur.fetchall()
-    sent = 0
-    for (uid,) in users:
-        try:
-            await ctx.bot.send_message(uid, text)
-            sent += 1
-        except: pass
-    await update.message.reply_text(f"✅ تم إرسال الرسالة لـ {sent} مستخدم.")
-    return True
-
-async def admin_give_vip(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID: return
+async def pre_checkout(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.pre_checkout_query
     try:
-        args = ctx.args
-        uid = int(args[0])
-        days = int(args[1]) if len(args) > 1 else 30
-        await set_vip(uid, days)
-        await update.message.reply_text(f"✅ تم تفعيل VIP لـ {uid} لمدة {days} يوم.")
-    except:
-        await update.message.reply_text("الاستخدام: `/give_vip [ID] [أيام]`", parse_mode="Markdown")
-
-async def admin_ban(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID: return
-    try:
-        uid = int(ctx.args[0])
         async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute("INSERT OR IGNORE INTO banned_users (user_id) VALUES (?)", (uid,))
-            await db.commit()
-        await update.message.reply_text(f"✅ تم حظر المستخدم {uid}.")
-    except:
-        await update.message.reply_text("الاستخدام: `/ban [ID]`", parse_mode="Markdown")
+            async with db.execute(
+                "SELECT user_id, tier, amount FROM pending_payments WHERE payload=?",
+                (query.invoice_payload,)
+            ) as cur:
+                row = await cur.fetchone()
+        valid = (
+            row is not None
+            and int(row[0]) == query.from_user.id
+            and row[1] in PRO_TIERS
+            and int(row[2]) == query.total_amount
+            and query.currency == "XTR"
+        )
+        if valid:
+            await query.answer(ok=True)
+        else:
+            await query.answer(
+                ok=False,
+                error_message="بيانات الفاتورة غير صالحة. اطلب فاتورة جديدة."
+            )
+    except Exception:
+        log.exception("Pre-checkout validation failed")
+        await query.answer(ok=False, error_message="تعذر التحقق من الدفع.")
 
-async def admin_unban(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID: return
+
+async def successful_payment(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    payment = update.effective_message.successful_payment
+    uid = update.effective_user.id
+    charge_id = payment.telegram_payment_charge_id
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT user_id, tier, amount FROM pending_payments WHERE payload=?",
+            (payment.invoice_payload,)
+        ) as cur:
+            row = await cur.fetchone()
+
+        if (
+            not row
+            or int(row[0]) != uid
+            or payment.currency != "XTR"
+            or int(row[2]) != int(payment.total_amount)
+            or row[1] not in PRO_TIERS
+        ):
+            await update.effective_message.reply_text(
+                "تعذر مطابقة عملية الدفع. تواصل مع الدعم واحتفظ بإيصال تيليجرام."
+            )
+            return
+
+        try:
+            await db.execute(
+                "INSERT INTO payments(charge_id,user_id,tier,amount,paid_at) "
+                "VALUES(?,?,?,?,?)",
+                (charge_id, uid, row[1], payment.total_amount, int(time.time()))
+            )
+        except aiosqlite.IntegrityError:
+            await update.effective_message.reply_text("تم تسجيل عملية الدفع مسبقًا.")
+            return
+        await db.execute(
+            "DELETE FROM pending_payments WHERE payload=?",
+            (payment.invoice_payload,)
+        )
+        await db.commit()
+
+    tier = PRO_TIERS[row[1]]
+    await add_vip(uid, tier["hours"], tier["name"])
+    await update.effective_message.reply_text(
+        f"🎉 تم الدفع بنجاح وتفعيل {tier['name']}!\n"
+        "شكرًا لاستخدامك AI Studio."
+    )
     try:
-        uid = int(ctx.args[0])
+        await context.bot.send_message(
+            ADMIN_ID,
+            f"💰 عملية VIP جديدة\nالمستخدم: {uid}\n"
+            f"الباقة: {tier['name']}\nالنجوم: {payment.total_amount}"
+        )
+    except Exception:
+        log.exception("Could not notify admin")
+
+
+async def gift_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await private_user_allowed(update):
+        return
+    uid = update.effective_user.id
+    now = int(time.time())
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT last_gift FROM users WHERE user_id=?", (uid,)
+        ) as cur:
+            row = await cur.fetchone()
+        last = int(row[0] or 0) if row else 0
+        if now - last < 86400:
+            left = 86400 - (now - last)
+            await update.effective_message.reply_text(
+                f"⏳ الهدية التالية بعد {left // 3600} ساعة "
+                f"{(left % 3600) // 60} دقيقة."
+            )
+            return
+        await db.execute(
+            "UPDATE users SET last_gift=?, credits=credits+20 WHERE user_id=?",
+            (now, uid)
+        )
+        await db.commit()
+    await update.effective_message.reply_text(
+        "🎁 مبروك! أضفنا 20 رصيدًا إضافيًا إلى حسابك."
+    )
+
+
+async def invite_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await private_user_allowed(update):
+        return
+    me = await context.bot.get_me()
+    uid = update.effective_user.id
+    user = await get_user(uid)
+    link = f"https://t.me/{me.username}?start=ref_{uid}"
+    await update.effective_message.reply_text(
+        f"🔗 رابط دعوتك:\n{link}\n\n"
+        "كل مستخدم جديد ينضم من رابطك يمنحك 3 أيام VIP.\n"
+        f"عدد إحالاتك: {user[6]}",
+        disable_web_page_preview=True
+    )
+
+
+async def clear_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await private_user_allowed(update):
+        return
+    await clear_history(update.effective_user.id)
+    await update.effective_message.reply_text("🧹 تم مسح ذاكرة محادثتك.")
+
+
+async def image_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await private_user_allowed(update):
+        return
+    prompt = " ".join(context.args).strip()
+    if not prompt:
+        await update.effective_message.reply_text(
+            "اكتب وصف الصورة بعد الأمر.\nمثال: /image مدينة مستقبلية وقت الغروب"
+        )
+        return
+    allowed, reason = await consume_quota(update.effective_user.id, "message")
+    if not allowed:
+        await update.effective_message.reply_text(
+            "انتهى رصيدك اليوم. استخدم /gift أو /vip."
+        )
+        return
+    status = await update.effective_message.reply_text("🎨 جاري إنشاء الصورة...")
+    try:
+        photo = await generate_image(prompt)
+        await status.delete()
+        await update.effective_message.reply_photo(
+            photo=io.BytesIO(photo),
+            caption="🎨 تم إنشاء الصورة بواسطة AI Studio."
+        )
+    except Exception:
+        log.exception("Image generation failed")
+        await status.edit_text("تعذر إنشاء الصورة حاليًا. حاول مرة أخرى لاحقًا.")
+
+
+# -------------------- SUPPORT --------------------
+async def support_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await private_user_allowed(update):
+        return
+    uid = update.effective_user.id
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT last_time FROM support_cooldown WHERE user_id=?", (uid,)
+        ) as cur:
+            row = await cur.fetchone()
+    last = int(row[0]) if row else 0
+    if int(time.time()) - last < 7200:
+        await update.effective_message.reply_text("⏳ يمكنك إرسال طلب دعم مرة كل ساعتين.")
+        return
+    context.user_data["waiting_support"] = True
+    await update.effective_message.reply_text("📝 اكتب رسالتك للدعم الآن.")
+
+
+async def cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    for key in ("waiting_support", "waiting_broadcast", "admin_reply_to"):
+        context.user_data.pop(key, None)
+    await update.effective_message.reply_text("✅ تم إلغاء العملية الحالية.")
+
+
+async def handle_support_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    context.user_data["waiting_support"] = False
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "INSERT INTO support_cooldown(user_id,last_time) VALUES(?,?) "
+            "ON CONFLICT(user_id) DO UPDATE SET last_time=excluded.last_time",
+            (uid, int(time.time()))
+        )
+        await db.commit()
+    keyboard = [[InlineKeyboardButton("↩️ رد على المستخدم",
+                                      callback_data=f"reply_{uid}")]]
+    await context.bot.send_message(
+        ADMIN_ID,
+        f"📩 طلب دعم جديد\nالمستخدم: {uid}\n\n{update.effective_message.text}",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+    await update.effective_message.reply_text("✅ تم إرسال رسالتك للدعم.")
+
+
+async def admin_reply_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    if query.from_user.id != ADMIN_ID:
+        return
+    uid = int(query.data.split("_", 1)[1])
+    context.user_data["admin_reply_to"] = uid
+    await query.message.reply_text("اكتب الرد الذي تريد إرساله للمستخدم.")
+
+
+# -------------------- ADMIN --------------------
+async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT COUNT(*) FROM users") as c:
+            users = (await c.fetchone())[0]
+        async with db.execute(
+            "SELECT COUNT(*) FROM users WHERE vip_until>?", (int(time.time()),)
+        ) as c:
+            vip = (await c.fetchone())[0]
+        async with db.execute("SELECT COUNT(*) FROM messages") as c:
+            messages = (await c.fetchone())[0]
+        async with db.execute("SELECT COUNT(*) FROM payments") as c:
+            payments = (await c.fetchone())[0]
+    await update.effective_message.reply_text(
+        f"📊 إحصائيات AI Studio\n👥 المستخدمون: {users}\n"
+        f"👑 اشتراكات نشطة: {vip}\n💬 الرسائل المحفوظة: {messages}\n"
+        f"💰 عمليات الدفع: {payments}"
+    )
+
+
+async def give_vip_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        return
+    try:
+        uid = int(context.args[0])
+        days = int(context.args[1]) if len(context.args) > 1 else 30
+        if days < 1 or days > 3650:
+            raise ValueError
+        await add_vip(uid, days * 24, "VIP من الإدارة")
+        await update.effective_message.reply_text("✅ تم تفعيل VIP للمستخدم.")
+        await context.bot.send_message(uid, f"🎉 تم منحك VIP لمدة {days} يومًا.")
+    except (IndexError, ValueError):
+        await update.effective_message.reply_text(
+            "الاستخدام: /give_vip USER_ID DAYS"
+        )
+
+
+async def ban_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        return
+    try:
+        uid = int(context.args[0])
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute("INSERT OR IGNORE INTO banned_users(user_id) VALUES(?)",
+                             (uid,))
+            await db.commit()
+        await update.effective_message.reply_text("🚫 تم حظر المستخدم.")
+    except (IndexError, ValueError):
+        await update.effective_message.reply_text("الاستخدام: /ban USER_ID")
+
+
+async def unban_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        return
+    try:
+        uid = int(context.args[0])
         async with aiosqlite.connect(DB_PATH) as db:
             await db.execute("DELETE FROM banned_users WHERE user_id=?", (uid,))
             await db.commit()
-        await update.message.reply_text(f"✅ تم فك الحظر عن {uid}.")
-    except:
-        await update.message.reply_text("الاستخدام: `/unban [ID]`", parse_mode="Markdown")
+        await update.effective_message.reply_text("✅ تم رفع الحظر.")
+    except (IndexError, ValueError):
+        await update.effective_message.reply_text("الاستخدام: /unban USER_ID")
 
-# ----------------- المعالجة الأساسية -----------------
-async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if await do_broadcast(update, ctx): return
-    if await send_admin_reply(update, ctx): return
-    if await send_number_to_user(update, ctx): return
-    if ctx.user_data.get("waiting_for_support"):
-        await handle_support_msg(update, ctx)
+
+async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
         return
-    
-    uid = update.effective_user.id
-    text = update.message.text
-    
-    # فحص الحظر
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("SELECT 1 FROM banned_users WHERE user_id=?", (uid,)) as cur:
-            if await cur.fetchone():
-                await update.message.reply_text("🚫 أنت محظور من استخدام البوت.")
-                return
-    
-    await update_user(uid, update.effective_user.first_name)
-    vip_until, _ = await get_user(uid)
-    is_vip = vip_until > time.time()
-    msgs, _ = await check_usage(uid)
-    if not is_vip and msgs >= FREE_MSG_LIMIT:
-        await update.message.reply_text(f"خلصت حد النهاردة ({FREE_MSG_LIMIT} رسالة). تعالي بكرة أو اشترك VIP من /vip.")
+    context.user_data["waiting_broadcast"] = True
+    await update.effective_message.reply_text("📢 أرسل نص رسالة الإذاعة الآن.")
+
+
+async def process_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.effective_message
+    user = update.effective_user
+    if not message or not message.text:
         return
-    
-    status_msg = await update.message.reply_text("⏳ جاري التفكير...")
-    await ctx.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
-    
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("INSERT INTO messages (user_id, role, content, ts) VALUES (?,?,?,?)", (uid, "user", text, int(time.time())))
-        await db.commit()
-        async with db.execute("SELECT role, content FROM messages WHERE user_id=? ORDER BY id DESC LIMIT 50", (uid,)) as cur:
-            rows = await cur.fetchall()
-    history = [{"role": r, "content": c} for r, c in reversed(rows)]
-    
-    try:
-        reply = await ask_ai(history)
-        await bump_usage(uid, is_file=False)
+
+    if context.user_data.get("waiting_broadcast") and user.id == ADMIN_ID:
+        context.user_data["waiting_broadcast"] = False
         async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute("INSERT INTO messages (user_id, role, content, ts) VALUES (?,?,?,?)", (uid, "assistant", reply, int(time.time())))
-            await db.commit()
-        await sync_to_gist()
-        await send_smart_reply(update, reply, status_msg)
-    except Exception as e:
-        await status_msg.edit_text(f"عذراً، حدث خطأ: {e}")
+            async with db.execute("SELECT user_id FROM users") as cur:
+                recipients = await cur.fetchall()
+        sent = 0
+        for (uid,) in recipients:
+            try:
+                await context.bot.send_message(uid, message.text)
+                sent += 1
+                await asyncio.sleep(0.04)
+            except Exception:
+                continue
+        await message.reply_text(f"✅ تم إرسال الرسالة إلى {sent} مستخدم.")
+        return
 
-async def on_document(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-    doc = update.message.document
-    if not doc or not doc.file_name:
-        await update.message.reply_text("الملف غير صالح.")
+    if context.user_data.get("admin_reply_to") and user.id == ADMIN_ID:
+        uid = context.user_data.pop("admin_reply_to")
+        try:
+            await context.bot.send_message(uid, f"📬 رد الإدارة:\n{message.text}")
+            await message.reply_text("✅ تم إرسال الرد.")
+        except Exception:
+            await message.reply_text("تعذر إرسال الرد لهذا المستخدم.")
         return
-    file_name = doc.file_name.lower()
-    ext = file_name.split('.')[-1]
-    await update_user(uid, update.effective_user.first_name)
-    vip_until, _ = await get_user(uid)
-    is_vip = vip_until > time.time()
-    _, files = await check_usage(uid)
-    if not is_vip and files >= FREE_FILE_LIMIT:
-        await update.message.reply_text(f"خلصت حد الملفات النهاردة ({FREE_FILE_LIMIT} ملف). تعالي بكرة أو اشترك VIP من /vip.")
+
+    if context.user_data.get("waiting_support"):
+        await handle_support_text(update, context)
         return
-    status_msg = await update.message.reply_text("⏳ جاري قراءة الملف...")
-    await ctx.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
+
+    if not await private_user_allowed(update):
+        return
+
+    uid = user.id
+    text = message.text.strip()
+    if not text:
+        return
+
+    prompt = image_prompt_from_text(text)
+    if prompt:
+        status = await message.reply_text("🎨 جاري إنشاء الصورة...")
+        try:
+            photo = await generate_image(prompt)
+            await status.delete()
+            await message.reply_photo(photo=io.BytesIO(photo),
+                                      caption="🎨 صورة AI Studio")
+        except Exception:
+            log.exception("Image generation failed")
+            await status.edit_text("تعذر إنشاء الصورة حاليًا.")
+        return
+
+    allowed, reason = await consume_quota(uid, "message")
+    if not allowed:
+        await message.reply_text(
+            "⛔ انتهى الحد المجاني اليوم.\n"
+            "استخدم /gift للحصول على رصيد، أو /vip للاشتراك."
+        )
+        return
+
+    status = await message.reply_text("⏳ AI Studio يفكر...")
     try:
-        file = await doc.get_file()
-        file_bytes = await file.download_as_bytearray()
-        text_content = ""
-        if ext == 'pdf':
-            pdf = PdfReader(io.BytesIO(file_bytes))
-            for page in pdf.pages: text_content += page.extract_text() or ""
-        elif ext == 'docx':
-            docx = Document(io.BytesIO(file_bytes))
-            for para in docx.paragraphs: text_content += para.text + "\n"
-        elif ext == 'pptx':
-            prs = Presentation(io.BytesIO(file_bytes))
-            for slide in prs.slides:
-                for shape in slide.shapes:
-                    if hasattr(shape, "text"): text_content += shape.text + "\n"
-        elif ext == 'xlsx':
-            wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True)
-            for sheet in wb.worksheets:
-                for row in sheet.iter_rows(values_only=True):
-                    row_text = " | ".join([str(cell) for cell in row if cell is not None])
-                    if row_text: text_content += row_text + "\n"
-        else: text_content = file_bytes.decode("utf-8", errors="ignore")
-        if not text_content.strip():
-            await status_msg.edit_text("الملف فاضي أو لا يحتوي على نص.")
-            return
-        prompt = f"هذا نص من ملف: {doc.file_name}\n\nالنص:\n{text_content[:10000]}\n\nمن فضلك لخص لي هذا الملف."
-        messages = [{"role": "user", "content": prompt}]
-        reply = await ask_ai(messages)
-        await bump_usage(uid, is_file=True)
-        await sync_to_gist()
-        await send_smart_reply(update, reply, status_msg)
-    except Exception as e:
-        await status_msg.edit_text(f"عذراً، حدث خطأ: {e}")
+        history = await get_history(uid)
+        history.append({"role": "user", "content": text})
+        answer = await ai_request(history)
+        await save_message(uid, "user", text)
+        await save_message(uid, "assistant", answer)
+        await send_ai_result(update, answer, status)
+    except Exception as exc:
+        log.exception("Text request failed")
+        try:
+            await status.edit_text(
+                "عذرًا، حصلت مشكلة أثناء معالجة طلبك. حاول مرة أخرى بعد قليل."
+            )
+        except Exception:
+            pass
 
-async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    log.error(f"Update {update} caused error {context.error}")
 
-async def post_init(app):
-    await app.bot.set_my_commands([
-        BotCommand("start", "بداية البوت"), BotCommand("vip", "الاشتراك المميز"),
-        BotCommand("profile", "حسابك وإحصائياتك"), BotCommand("support", "الدعم الفني"),
-        BotCommand("cancel", "إلغاء أي عملية"), BotCommand("help", "المساعدة")
-    ])
-    await sync_from_gist()
+# -------------------- FILES & PHOTOS --------------------
+async def extract_document_text(filename, data):
+    ext = filename.lower().rsplit(".", 1)[-1] if "." in filename else ""
+    if ext == "pdf":
+        if PdfReader is None:
+            raise RuntimeError("مكتبة قراءة PDF غير مثبتة.")
+        reader = PdfReader(io.BytesIO(data))
+        return "\n".join(page.extract_text() or "" for page in reader.pages)
+    if ext == "docx":
+        if Document is None:
+            raise RuntimeError("مكتبة Word غير مثبتة.")
+        doc = Document(io.BytesIO(data))
+        return "\n".join(p.text for p in doc.paragraphs)
+    if ext in ("xlsx", "xlsm"):
+        if openpyxl is None:
+            raise RuntimeError("مكتبة Excel غير مثبتة.")
+        workbook = openpyxl.load_workbook(
+            io.BytesIO(data), read_only=True, data_only=True
+        )
+        chunks = []
+        for sheet in workbook.worksheets:
+            chunks.append(f"ورقة: {sheet.title}")
+            for row in sheet.iter_rows(values_only=True):
+                values = [str(v) for v in row if v is not None]
+                if values:
+                    chunks.append(" | ".join(values))
+        workbook.close()
+        return "\n".join(chunks)
+    if ext in ("txt", "csv", "md", "json", "py", "js", "html", "css"):
+        return data.decode("utf-8-sig", errors="replace")
+    raise RuntimeError("نوع الملف غير مدعوم. المدعوم: PDF, DOCX, XLSX, TXT, CSV, MD, JSON, PY, JS.")
+
+
+async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await private_user_allowed(update):
+        return
+    doc = update.effective_message.document
+    if not doc:
+        return
+    if doc.file_size and doc.file_size > MAX_FILE_MB * 1024 * 1024:
+        await update.effective_message.reply_text(
+            f"حجم الملف أكبر من الحد المسموح ({MAX_FILE_MB} MB)."
+        )
+        return
+
+    allowed, reason = await consume_quota(update.effective_user.id, "file")
+    if not allowed:
+        await update.effective_message.reply_text(
+            "⛔ انتهى حد الملفات اليوم. استخدم /vip أو /gift."
+        )
+        return
+
+    status = await update.effective_message.reply_text("📂 جاري قراءة الملف...")
+    try:
+        tg_file = await doc.get_file()
+        raw = bytes(await tg_file.download_as_bytearray())
+        extracted = await extract_document_text(doc.file_name or "file.txt", raw)
+        if not extracted.strip():
+            raise RuntimeError("لم أتمكن من استخراج نص من الملف.")
+        prompt = (
+            "حلل الملف التالي باللغة العربية. ابدأ بملخص واضح، "
+            "ثم أهم النقاط، وأجب عن أي معلومات مفيدة فيه.\n\n"
+            + extracted[:18000]
+        )
+        answer = await ai_request([{"role": "user", "content": prompt}])
+        await send_ai_result(update, answer, status)
+    except Exception as exc:
+        log.exception("Document processing failed")
+        try:
+            await status.edit_text(f"تعذر معالجة الملف: {str(exc)[:250]}")
+        except Exception:
+            pass
+
+
+async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await private_user_allowed(update):
+        return
+    allowed, reason = await consume_quota(update.effective_user.id, "message")
+    if not allowed:
+        await update.effective_message.reply_text(
+            "⛔ انتهى حد الرسائل اليوم. استخدم /gift أو /vip."
+        )
+        return
+
+    status = await update.effective_message.reply_text("🖼️ جاري تحليل الصورة...")
+    try:
+        photo = update.effective_message.photo[-1]
+        tg_file = await photo.get_file()
+        raw = bytes(await tg_file.download_as_bytearray())
+        question = update.effective_message.caption or "حلل الصورة واشرح ما يظهر فيها."
+        answer = await analyze_photo(raw, question)
+        await send_ai_result(update, answer, status)
+    except Exception:
+        log.exception("Photo analysis failed")
+        try:
+            await status.edit_text(
+                "تعذر تحليل الصورة. قد يكون نموذج الرؤية غير متاح أو لا يدعم الصور."
+            )
+        except Exception:
+            pass
+
+
+# -------------------- BUTTONS / STARTUP --------------------
+async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    if query.data == "menu_vip":
+        await vip_menu_from_query(query)
+    elif query.data == "menu_profile":
+        uid = query.from_user.id
+        user = await get_user(uid)
+        msgs, files = await get_usage(uid)
+        vip = user and user[2] > int(time.time())
+        await query.message.reply_text(
+            f"👤 {user[1] or 'مستخدم'}\n🆔 {uid}\n"
+            f"⭐ {'VIP' if vip else 'مجاني'}\n"
+            f"💬 {msgs}/{FREE_MSG_LIMIT}\n📁 {files}/{FREE_FILE_LIMIT}\n"
+            f"💎 الرصيد: {user[4]}\n🔗 الإحالات: {user[6]}"
+        )
+    elif query.data == "menu_help":
+        await query.message.reply_text(
+            "أرسل رسالة للمحادثة، صورة للتحليل، أو استخدم /image لوصف صورة. "
+            "الأوامر: /vip /profile /gift /invite /clear /support"
+        )
+    elif query.data == "menu_chat":
+        await query.message.reply_text("اكتب سؤالك وسأحاول مساعدتك.")
+
+
+async def vip_menu_from_query(query):
+    keyboard = [
+        [InlineKeyboardButton(
+            f"👑 {tier['name']} — {tier['stars']} ⭐",
+            callback_data=f"buy_{key}"
+        )]
+        for key, tier in PRO_TIERS.items()
+    ]
+    await query.message.reply_text(
+        "👑 اختر باقة VIP:",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+
+
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    log.error("Unhandled bot error", exc_info=context.error)
+
+
+async def post_init(application: Application):
     await init_db()
+    await application.bot.set_my_commands([
+        BotCommand("start", "بدء استخدام البوت"),
+        BotCommand("help", "المساعدة"),
+        BotCommand("vip", "باقات VIP"),
+        BotCommand("profile", "حسابي ورصيدي"),
+        BotCommand("gift", "الهدية اليومية"),
+        BotCommand("invite", "رابط دعوة الأصدقاء"),
+        BotCommand("image", "إنشاء صورة"),
+        BotCommand("clear", "مسح ذاكرة المحادثة"),
+        BotCommand("support", "الدعم الفني"),
+        BotCommand("cancel", "إلغاء العملية"),
+    ])
+    log.info("AI Studio initialized")
+
 
 def main():
-    if not BOT_TOKEN or not GROQ_API_KEY: return
-    app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
+    if not BOT_TOKEN:
+        raise RuntimeError("BOT_TOKEN environment variable is missing.")
+    if not API_KEY:
+        raise RuntimeError("OPENROUTER_API_KEY/GROQ_API_KEY environment variable is missing.")
+
+    app = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .post_init(post_init)
+        .build()
+    )
+
     app.add_error_handler(error_handler)
-    
+
+    # Commands
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CommandHandler("profile", profile))
     app.add_handler(CommandHandler("vip", vip_menu))
+    app.add_handler(CommandHandler("gift", gift_cmd))
+    app.add_handler(CommandHandler("invite", invite_cmd))
+    app.add_handler(CommandHandler("image", image_cmd))
+    app.add_handler(CommandHandler("clear", clear_cmd))
     app.add_handler(CommandHandler("support", support_cmd))
     app.add_handler(CommandHandler("cancel", cancel_cmd))
-    
-    # أوامر الأدمن
-    app.add_handler(CommandHandler("stats", admin_stats))
-    app.add_handler(CommandHandler("broadcast", admin_broadcast))
-    app.add_handler(CommandHandler("give_vip", admin_give_vip))
-    app.add_handler(CommandHandler("ban", admin_ban))
-    app.add_handler(CommandHandler("unban", admin_unban))
-    
-    app.add_handler(CallbackQueryHandler(pay_stars_cb, pattern="^pay_stars$"))
-    app.add_handler(CallbackQueryHandler(pay_cash_cb, pattern="^pay_cash$"))
-    app.add_handler(CallbackQueryHandler(cancel_cash_cb, pattern="^cancel_cash$"))
-    app.add_handler(CallbackQueryHandler(request_cash_cb, pattern="^request_cash$"))
-    
+
+    # Admin commands
+    app.add_handler(CommandHandler("stats", stats_cmd))
+    app.add_handler(CommandHandler("give_vip", give_vip_cmd))
+    app.add_handler(CommandHandler("ban", ban_cmd))
+    app.add_handler(CommandHandler("unban", unban_cmd))
+    app.add_handler(CommandHandler("broadcast", broadcast_cmd))
+
+    # Payments and callbacks
+    app.add_handler(CallbackQueryHandler(buy_tier_callback, pattern=r"^buy_"))
+    app.add_handler(CallbackQueryHandler(menu_callback, pattern=r"^menu_"))
+    app.add_handler(CallbackQueryHandler(admin_reply_callback, pattern=r"^reply_\d+$"))
     app.add_handler(PreCheckoutQueryHandler(pre_checkout))
     app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, successful_payment))
-    
-    app.add_handler(CallbackQueryHandler(admin_cash_action, pattern="^(send_cash|reject_cash)_\\d+$"))
-    app.add_handler(CallbackQueryHandler(admin_approval_cb, pattern="^(approve|reject)_\\d+$"))
-    app.add_handler(CallbackQueryHandler(admin_reply_cb, pattern="^reply_\\d+$"))
-    
-    app.add_handler(MessageHandler(filters.PHOTO & filters.ChatType.PRIVATE, handle_receipt))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
-    app.add_handler(MessageHandler(filters.Document.ALL, on_document))
-    
+
+    # Incoming content
+    app.add_handler(MessageHandler(filters.PHOTO & filters.ChatType.PRIVATE, handle_photo))
+    app.add_handler(MessageHandler(filters.Document.ALL & filters.ChatType.PRIVATE, handle_document))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, process_text))
+
+    log.info("Starting AI Studio polling...")
     app.run_polling(drop_pending_updates=True)
+
 
 if __name__ == "__main__":
     main()
