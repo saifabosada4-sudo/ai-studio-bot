@@ -365,16 +365,21 @@ async def analyze_photo(photo_bytes, question):
 
 
 async def generate_image(prompt):
+    """Request an image and reject HTML/error pages masquerading as images."""
     url = (
         "https://image.pollinations.ai/prompt/"
         + quote(prompt[:700], safe="")
         + "?width=1024&height=1024&nologo=true"
     )
-    async with httpx.AsyncClient(timeout=90) as client:
-        response = await client.get(url, follow_redirects=True)
+    async with httpx.AsyncClient(timeout=httpx.Timeout(120.0), follow_redirects=True) as client:
+        response = await client.get(url, headers={"Accept": "image/*"})
         response.raise_for_status()
-        if not response.content:
-            raise RuntimeError("خدمة الصور لم تُرجع صورة.")
+        content_type = response.headers.get("content-type", "").lower()
+        if not content_type.startswith("image/") or len(response.content) < 1000:
+            raise RuntimeError(
+                "خدمة توليد الصور لم تُرجع ملف صورة صالحًا؛ "
+                f"نوع الاستجابة: {content_type or 'غير معروف'}"
+            )
         return response.content
 
 
@@ -386,35 +391,64 @@ async def reply_long(message, text):
         await message.reply_text(text[start:start + 3900])
 
 
-async def send_ai_result(update, answer, status):
+async def send_ai_result(update, answer, status, user_prompt=""):
     try:
         await status.delete()
     except Exception:
         pass
 
-    # Send the answer as text, then attach code blocks as files for convenience.
     await reply_long(update.effective_message, answer)
-    blocks = re.findall(r"```(?:[a-zA-Z0-9_+#.-]+)?\s*\n(.*?)```",
-                        answer, re.DOTALL)
-    for index, block in enumerate(blocks[:3], start=1):
-        data = io.BytesIO(block.strip().encode("utf-8"))
-        data.name = f"AI_Studio_Code_{index}.txt"
+
+    # Preserve the real language/extension instead of sending every code file as TXT.
+    blocks = re.findall(
+        r"```([a-zA-Z0-9_+#.-]*)\s*\n(.*?)```", answer, re.DOTALL
+    )
+    prompt_lower = (user_prompt or "").lower()
+    for index, (language, block) in enumerate(blocks[:3], start=1):
+        code = block.strip()
+        lang = (language or "").lower().strip()
+        if not lang:
+            if "<!doctype html" in code.lower() or "<html" in code.lower():
+                lang = "html"
+            elif "<style" in code.lower() or "{" in code and "color:" in code:
+                lang = "css"
+            elif "def " in code or "import " in code:
+                lang = "python"
+            elif "function " in code or "console.log" in code:
+                lang = "javascript"
+            elif "html" in prompt_lower or "صفحة" in prompt_lower:
+                lang = "html"
+        extensions = {
+            "html": "html", "htm": "html", "css": "css",
+            "js": "js", "javascript": "js", "typescript": "ts",
+            "ts": "ts", "py": "py", "python": "py",
+            "json": "json", "xml": "xml", "sql": "sql",
+            "java": "java", "cpp": "cpp", "c": "c", "php": "php",
+            "sh": "sh", "bash": "sh", "txt": "txt"
+        }
+        ext = extensions.get(lang, "html" if ("html" in prompt_lower or "صفحة" in prompt_lower) and ("<html" in code.lower() or "<!doctype" in code.lower()) else "txt")
+        data = io.BytesIO(code.encode("utf-8"))
+        data.name = f"AI_Studio_Code_{index}.{ext}"
         await update.effective_message.reply_document(
             document=data,
-            caption="📄 نسخة من الكود"
+            filename=data.name,
+            caption=f"📄 ملف الكود ({ext.upper()})"
         )
 
 
 def image_prompt_from_text(text):
-    patterns = ("اصنع صورة", "اعمل صورة", "ارسم", "أنشئ صورة",
-                "ولد صورة", "generate image", "draw")
-    lower = text.lower()
+    """Recognize natural Arabic/English image-generation requests."""
+    cleaned = (text or "").strip()
+    patterns = [
+        r"^(?:من فضلك\s*)?(?:اصنع|اعمل|أنشئ|انشئ|ولد|ولّد|ارسم)\s+(?:لي\s+)?(?:صورة|صوره|رسم(?:ة)?)(?:\s+لي)?\s*[:：،-]?\s*(.*)$",
+        r"^(?:صمم|صمّم)\s+(?:لي\s+)?(?:صورة|صوره)\s*[:：،-]?\s*(.*)$",
+        r"^(?:generate|create|draw)\s+(?:me\s+)?(?:an?\s+)?image\s*(?:of)?\s*[:：,-]?\s*(.*)$",
+    ]
     for pattern in patterns:
-        pos = lower.find(pattern.lower())
-        if pos >= 0:
-            prompt = text[pos + len(pattern):].strip(" :،")
-            if prompt:
-                return prompt
+        match = re.match(pattern, cleaned, flags=re.IGNORECASE | re.DOTALL)
+        if match:
+            prompt = match.group(1).strip(" \t:：،,-")
+            return prompt or "صورة جميلة عالية الجودة بأسلوب واقعي"
     return None
 
 
@@ -908,16 +942,24 @@ async def process_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     prompt = image_prompt_from_text(text)
-    if prompt:
+    if prompt is not None:
+        allowed, reason = await consume_quota(uid, "message")
+        if not allowed:
+            await message.reply_text("⛔ انتهى الحد المجاني اليوم. استخدم /gift أو /vip.")
+            return
         status = await message.reply_text("🎨 جاري إنشاء الصورة...")
         try:
             photo = await generate_image(prompt)
             await status.delete()
-            await message.reply_photo(photo=io.BytesIO(photo),
-                                      caption="🎨 صورة AI Studio")
+            image_file = io.BytesIO(photo)
+            image_file.name = "AI_Studio_Image.jpg"
+            await message.reply_photo(photo=image_file, caption="🎨 صورة AI Studio")
         except Exception:
             log.exception("Image generation failed")
-            await status.edit_text("تعذر إنشاء الصورة حاليًا.")
+            try:
+                await status.edit_text("تعذر إنشاء الصورة الآن؛ خدمة الصور لم تُرجع صورة صالحة. جرّب مرة أخرى لاحقًا.")
+            except Exception:
+                pass
         return
 
     allowed, reason = await consume_quota(uid, "message")
@@ -935,7 +977,7 @@ async def process_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         answer = await ai_request(history)
         await save_message(uid, "user", text)
         await save_message(uid, "assistant", answer)
-        await send_ai_result(update, answer, status)
+        await send_ai_result(update, answer, status, user_prompt=text)
     except Exception as exc:
         log.exception("Text request failed")
         try:
@@ -1002,6 +1044,11 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         tg_file = await doc.get_file()
         raw = bytes(await tg_file.download_as_bytearray())
+        if (doc.mime_type or "").startswith("image/"):
+            question = update.effective_message.caption or "حلل هذه الصورة واشرح ما يظهر فيها، وإذا كانت ورقة تدريبات فاستخرج الأسئلة وساعدني في حلها خطوة بخطوة."
+            answer = await analyze_photo(raw, question)
+            await send_ai_result(update, answer, status)
+            return
         extracted = await extract_document_text(doc.file_name or "file.txt", raw)
         if not extracted.strip():
             raise RuntimeError("لم أتمكن من استخراج نص من الملف.")
@@ -1035,7 +1082,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         photo = update.effective_message.photo[-1]
         tg_file = await photo.get_file()
         raw = bytes(await tg_file.download_as_bytearray())
-        question = update.effective_message.caption or "حلل الصورة واشرح ما يظهر فيها."
+        question = update.effective_message.caption or "افحص الصورة جيدًا. إذا كانت ورقة تدريبات أو سؤالًا دراسيًا، اقرأ النص والأسئلة الظاهرة وساعدني في الحل خطوة بخطوة. وإذا كانت صورة عادية، صف ما يظهر فيها."
         answer = await analyze_photo(raw, question)
         await send_ai_result(update, answer, status)
     except Exception:
