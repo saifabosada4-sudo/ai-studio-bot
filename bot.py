@@ -51,6 +51,9 @@ API_BASE_URL = os.getenv(
 ).rstrip("/")
 
 CHAT_MODEL = os.getenv("CHAT_MODEL", "openai/gpt-oss-120b")
+# Image generation is a separate service from the chat model.
+POLLINATIONS_API_KEY = os.getenv("POLLINATIONS_API_KEY", "").strip()
+IMAGE_MODEL = os.getenv("IMAGE_MODEL", "black-forest-labs/flux.1-schnell")
 VISION_MODEL = os.getenv(
     "VISION_MODEL",
     "meta-llama/llama-4-scout-17b-16e-instruct"
@@ -63,9 +66,11 @@ MAX_FILE_MB = int(os.getenv("MAX_FILE_MB", "15"))
 HISTORY_LIMIT = 20
 SYSTEM_PROMPT = os.getenv(
     "SYSTEM_PROMPT",
-    "أنت AI Studio، مساعد ذكي مفيد. أجب بالعربية افتراضياً، "
-    "واشرح بوضوح. عند كتابة الأكواد استخدم كتل Markdown، "
-    "ولا تدّع تنفيذ شيء لم تنفذه."
+    "أنت AI Studio، مساعد محادثة ذكي وودود. تحدث بصورة طبيعية مثل مساعد شخصي، "
+    "وأجب بالعربية المصرية أو العربية المبسطة حسب أسلوب المستخدم. افهم الأسئلة القصيرة "
+    "والتحيات والمتابعة من سياق المحادثة. إذا طلب المستخدم كودًا، أعد كودًا صحيحًا "
+    "داخل كتلة Markdown مع اسم اللغة، ولا تدّع تنفيذ شيء لم تنفذه. إذا طلب صورة "
+    "فإن النظام سيتولى توليدها؛ لا تكتفِ بكتابة وصف أو كود رسم. كن واضحًا ولا تخترع."
 )
 
 PRO_TIERS = {
@@ -365,22 +370,37 @@ async def analyze_photo(photo_bytes, question):
 
 
 async def generate_image(prompt):
-    """Request an image and reject HTML/error pages masquerading as images."""
+    """Generate an image through the current Pollinations image API."""
     url = (
-        "https://image.pollinations.ai/prompt/"
-        + quote(prompt[:700], safe="")
-        + "?width=1024&height=1024&nologo=true"
+        "https://gen.pollinations.ai/image/"
+        + quote(prompt[:1200], safe="")
+        + "?model=" + quote(IMAGE_MODEL, safe="")
+        + "&width=1024&height=1024"
     )
-    async with httpx.AsyncClient(timeout=httpx.Timeout(120.0), follow_redirects=True) as client:
-        response = await client.get(url, headers={"Accept": "image/*"})
-        response.raise_for_status()
+    headers = {"Accept": "image/jpeg,image/png,image/*"}
+    if POLLINATIONS_API_KEY:
+        headers["Authorization"] = f"Bearer {POLLINATIONS_API_KEY}"
+
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(180.0), follow_redirects=True
+    ) as client:
+        response = await client.get(url, headers=headers)
+        if response.status_code >= 400:
+            log.error("Image provider returned %s: %s",
+                      response.status_code, response.text[:500])
+            if response.status_code in (401, 403):
+                raise RuntimeError(
+                    "خدمة الصور تحتاج مفتاح Pollinations صالحًا في "
+                    "POLLINATIONS_API_KEY. مفتاح المحادثة لا يكفي لتوليد الصور."
+                )
+            raise RuntimeError(f"خدمة الصور رجعت خطأ HTTP {response.status_code}.")
         content_type = response.headers.get("content-type", "").lower()
         if not content_type.startswith("image/") or len(response.content) < 1000:
             raise RuntimeError(
-                "خدمة توليد الصور لم تُرجع ملف صورة صالحًا؛ "
+                "خدمة الصور لم تُرجع ملف صورة صالحًا؛ "
                 f"نوع الاستجابة: {content_type or 'غير معروف'}"
             )
-        return response.content
+        return response.content, content_type
 
 
 # -------------------- HELPERS --------------------
@@ -404,6 +424,10 @@ async def send_ai_result(update, answer, status, user_prompt=""):
         r"```([a-zA-Z0-9_+#.-]*)\s*\n(.*?)```", answer, re.DOTALL
     )
     prompt_lower = (user_prompt or "").lower()
+    if not blocks and ("html" in prompt_lower or "صفحة" in prompt_lower or "موقع" in prompt_lower):
+        html_match = re.search(r"(?is)(<!doctype html.*|<html\b.*?</html>)", answer)
+        if html_match:
+            blocks = [("html", html_match.group(1))]
     for index, (language, block) in enumerate(blocks[:3], start=1):
         code = block.strip()
         lang = (language or "").lower().strip()
@@ -437,12 +461,13 @@ async def send_ai_result(update, answer, status, user_prompt=""):
 
 
 def image_prompt_from_text(text):
-    """Recognize natural Arabic/English image-generation requests."""
+    """Recognize natural-language image requests without requiring /image."""
     cleaned = (text or "").strip()
     patterns = [
-        r"^(?:من فضلك\s*)?(?:اصنع|اعمل|أنشئ|انشئ|ولد|ولّد|ارسم)\s+(?:لي\s+)?(?:صورة|صوره|رسم(?:ة)?)(?:\s+لي)?\s*[:：،-]?\s*(.*)$",
-        r"^(?:صمم|صمّم)\s+(?:لي\s+)?(?:صورة|صوره)\s*[:：،-]?\s*(.*)$",
-        r"^(?:generate|create|draw)\s+(?:me\s+)?(?:an?\s+)?image\s*(?:of)?\s*[:：,-]?\s*(.*)$",
+        r"^(?:من فضلك\s*)?(?:ممكن\s*)?(?:اصنع|اعمل|أنشئ|انشئ|ولد|ولّد|ارسم|صمم|صمّم)\s+(?:لي\s+)?(?:صورة|صوره|رسم(?:ة)?)\s*(?:لي\s*)?[:：،-]?\s*(.*)$",
+        r"^(?:ارسم|ارسملي)\s+(?:لي\s+)?(.+)$",
+        r"^(?:عايز|عاوز|عايزة|عاوزة|أريد|اريد)\s+(?:لي\s+)?(?:صورة|صوره)\s+(?:لـ?ي?\s*)?(.*)$",
+        r"^(?:generate|create|draw)\s+(?:me\s+)?(?:an?\s+)?(?:image|picture|photo)\s*(?:of)?\s*[:：,-]?\s*(.*)$",
     ]
     for pattern in patterns:
         match = re.match(pattern, cleaned, flags=re.IGNORECASE | re.DOTALL)
@@ -534,7 +559,8 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "📚 أوامر AI Studio:\n"
         "/start - البداية\n/vip - باقات VIP\n/profile - حسابك ورصيدك\n"
         "/gift - الهدية اليومية\n/invite - رابط الدعوة\n"
-        "/image وصف الصورة - إنشاء صورة\n/clear - مسح ذاكرة المحادثة\n"
+        "اكتب طلب إنشاء الصورة مباشرة مثل: اصنع لي صورة كلب\n"
+        "/clear - مسح ذاكرة المحادثة\n"
         "/support - التواصل مع الدعم\n/cancel - إلغاء العملية الحالية\n\n"
         "يمكنك أيضًا إرسال صورة لتحليلها أو ملف PDF / DOCX / XLSX / TXT."
     )
@@ -743,32 +769,6 @@ async def clear_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text("🧹 تم مسح ذاكرة محادثتك.")
 
 
-async def image_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await private_user_allowed(update):
-        return
-    prompt = " ".join(context.args).strip()
-    if not prompt:
-        await update.effective_message.reply_text(
-            "اكتب وصف الصورة بعد الأمر.\nمثال: /image مدينة مستقبلية وقت الغروب"
-        )
-        return
-    allowed, reason = await consume_quota(update.effective_user.id, "message")
-    if not allowed:
-        await update.effective_message.reply_text(
-            "انتهى رصيدك اليوم. استخدم /gift أو /vip."
-        )
-        return
-    status = await update.effective_message.reply_text("🎨 جاري إنشاء الصورة...")
-    try:
-        photo = await generate_image(prompt)
-        await status.delete()
-        await update.effective_message.reply_photo(
-            photo=io.BytesIO(photo),
-            caption="🎨 تم إنشاء الصورة بواسطة AI Studio."
-        )
-    except Exception:
-        log.exception("Image generation failed")
-        await status.edit_text("تعذر إنشاء الصورة حاليًا. حاول مرة أخرى لاحقًا.")
 
 
 # -------------------- SUPPORT --------------------
@@ -790,7 +790,7 @@ async def support_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    for key in ("waiting_support", "waiting_broadcast", "admin_reply_to"):
+    for key in ("waiting_support", "waiting_broadcast", "admin_reply_to", "admin_action"):
         context.user_data.pop(key, None)
     await update.effective_message.reply_text("✅ تم إلغاء العملية الحالية.")
 
@@ -823,6 +823,64 @@ async def admin_reply_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     uid = int(query.data.split("_", 1)[1])
     context.user_data["admin_reply_to"] = uid
     await query.message.reply_text("اكتب الرد الذي تريد إرساله للمستخدم.")
+
+
+# -------------------- ADMIN PANEL --------------------
+def admin_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📊 الإحصائيات", callback_data="admin_stats")],
+        [InlineKeyboardButton("📢 إذاعة رسالة", callback_data="admin_broadcast")],
+        [InlineKeyboardButton("👑 منح VIP", callback_data="admin_givevip")],
+        [InlineKeyboardButton("🚫 حظر مستخدم", callback_data="admin_ban"),
+         InlineKeyboardButton("✅ رفع الحظر", callback_data="admin_unban")],
+        [InlineKeyboardButton("❌ إغلاق", callback_data="admin_close")],
+    ])
+
+
+async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        return
+    await update.effective_message.reply_text(
+        "🛠 لوحة إدارة AI Studio\nاختر العملية المطلوبة:",
+        reply_markup=admin_keyboard()
+    )
+
+
+async def admin_panel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if query.from_user.id != ADMIN_ID:
+        await query.answer("هذه اللوحة خاصة بالمدير.", show_alert=True)
+        return
+    await query.answer()
+    action = query.data
+    if action == "admin_close":
+        await query.edit_message_text("تم إغلاق لوحة الإدارة.")
+    elif action == "admin_stats":
+        async with aiosqlite.connect(DB_PATH) as db:
+            async with db.execute("SELECT COUNT(*) FROM users") as c:
+                users = (await c.fetchone())[0]
+            async with db.execute("SELECT COUNT(*) FROM users WHERE vip_until>?", (int(time.time()),)) as c:
+                vip = (await c.fetchone())[0]
+            async with db.execute("SELECT COUNT(*) FROM messages") as c:
+                messages = (await c.fetchone())[0]
+            async with db.execute("SELECT COUNT(*) FROM payments") as c:
+                payments = (await c.fetchone())[0]
+        await query.message.reply_text(
+            f"📊 إحصائيات AI Studio\n👥 المستخدمون: {users}\n"
+            f"👑 VIP نشط: {vip}\n💬 الرسائل المحفوظة: {messages}\n"
+            f"💰 عمليات الدفع: {payments}", reply_markup=admin_keyboard()
+        )
+    elif action == "admin_broadcast":
+        context.user_data["waiting_broadcast"] = True
+        await query.message.reply_text("📢 أرسل نص الإذاعة الآن. للإلغاء اكتب /cancel.")
+    elif action in ("admin_givevip", "admin_ban", "admin_unban"):
+        context.user_data["admin_action"] = action
+        prompts = {
+            "admin_givevip": "أرسل رقم المستخدم والمدة بالأيام بهذا الشكل: 123456789 30",
+            "admin_ban": "أرسل رقم المستخدم المراد حظره.",
+            "admin_unban": "أرسل رقم المستخدم المراد رفع الحظر عنه.",
+        }
+        await query.message.reply_text(prompts[action] + "\nللإلغاء اكتب /cancel.")
 
 
 # -------------------- ADMIN --------------------
@@ -904,6 +962,35 @@ async def process_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not message or not message.text:
         return
 
+    if context.user_data.get("admin_action") and user.id == ADMIN_ID:
+        action = context.user_data.pop("admin_action")
+        parts = message.text.strip().split()
+        try:
+            target_id = int(parts[0])
+            if action == "admin_givevip":
+                days = int(parts[1]) if len(parts) > 1 else 30
+                if not 1 <= days <= 3650:
+                    raise ValueError
+                await add_vip(target_id, days * 24, "VIP من الإدارة")
+                await message.reply_text(f"✅ تم منح المستخدم {target_id} اشتراك VIP لمدة {days} يومًا.")
+                try:
+                    await context.bot.send_message(target_id, f"🎉 تم منحك VIP لمدة {days} يومًا من إدارة AI Studio.")
+                except Exception:
+                    pass
+            elif action == "admin_ban":
+                async with aiosqlite.connect(DB_PATH) as db:
+                    await db.execute("INSERT OR IGNORE INTO banned_users(user_id) VALUES(?)", (target_id,))
+                    await db.commit()
+                await message.reply_text(f"🚫 تم حظر المستخدم {target_id}.")
+            elif action == "admin_unban":
+                async with aiosqlite.connect(DB_PATH) as db:
+                    await db.execute("DELETE FROM banned_users WHERE user_id=?", (target_id,))
+                    await db.commit()
+                await message.reply_text(f"✅ تم رفع الحظر عن المستخدم {target_id}.")
+        except (ValueError, IndexError):
+            await message.reply_text("صيغة غير صحيحة. افتح /admin وحاول مرة أخرى.")
+        return
+
     if context.user_data.get("waiting_broadcast") and user.id == ADMIN_ID:
         context.user_data["waiting_broadcast"] = False
         async with aiosqlite.connect(DB_PATH) as db:
@@ -949,15 +1036,15 @@ async def process_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         status = await message.reply_text("🎨 جاري إنشاء الصورة...")
         try:
-            photo = await generate_image(prompt)
+            photo, mime = await generate_image(prompt)
             await status.delete()
             image_file = io.BytesIO(photo)
-            image_file.name = "AI_Studio_Image.jpg"
+            image_file.name = "AI_Studio_Image.png" if "png" in mime else "AI_Studio_Image.jpg"
             await message.reply_photo(photo=image_file, caption="🎨 صورة AI Studio")
-        except Exception:
+        except Exception as exc:
             log.exception("Image generation failed")
             try:
-                await status.edit_text("تعذر إنشاء الصورة الآن؛ خدمة الصور لم تُرجع صورة صالحة. جرّب مرة أخرى لاحقًا.")
+                await status.edit_text(f"تعذر إنشاء الصورة: {str(exc)[:300]}")
             except Exception:
                 pass
         return
@@ -1114,8 +1201,8 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
     elif query.data == "menu_help":
         await query.message.reply_text(
-            "أرسل رسالة للمحادثة، صورة للتحليل، أو استخدم /image لوصف صورة. "
-            "الأوامر: /vip /profile /gift /invite /clear /support"
+            "أرسل رسالة عادية للمحادثة، أو اكتب طلب الصورة مباشرة، أو أرسل صورة لتحليلها. "
+            "الأوامر الجانبية: /vip /profile /gift /invite /clear /support"
         )
     elif query.data == "menu_chat":
         await query.message.reply_text("اكتب سؤالك وسأحاول مساعدتك.")
@@ -1148,7 +1235,6 @@ async def post_init(application: Application):
         BotCommand("profile", "حسابي ورصيدي"),
         BotCommand("gift", "الهدية اليومية"),
         BotCommand("invite", "رابط دعوة الأصدقاء"),
-        BotCommand("image", "إنشاء صورة"),
         BotCommand("clear", "مسح ذاكرة المحادثة"),
         BotCommand("support", "الدعم الفني"),
         BotCommand("cancel", "إلغاء العملية"),
@@ -1178,10 +1264,10 @@ def main():
     app.add_handler(CommandHandler("vip", vip_menu))
     app.add_handler(CommandHandler("gift", gift_cmd))
     app.add_handler(CommandHandler("invite", invite_cmd))
-    app.add_handler(CommandHandler("image", image_cmd))
     app.add_handler(CommandHandler("clear", clear_cmd))
     app.add_handler(CommandHandler("support", support_cmd))
     app.add_handler(CommandHandler("cancel", cancel_cmd))
+    app.add_handler(CommandHandler("admin", admin_cmd))
 
     # Admin commands
     app.add_handler(CommandHandler("stats", stats_cmd))
@@ -1194,6 +1280,7 @@ def main():
     app.add_handler(CallbackQueryHandler(buy_tier_callback, pattern=r"^buy_"))
     app.add_handler(CallbackQueryHandler(menu_callback, pattern=r"^menu_"))
     app.add_handler(CallbackQueryHandler(admin_reply_callback, pattern=r"^reply_\d+$"))
+    app.add_handler(CallbackQueryHandler(admin_panel_callback, pattern=r"^admin_"))
     app.add_handler(PreCheckoutQueryHandler(pre_checkout))
     app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, successful_payment))
 
