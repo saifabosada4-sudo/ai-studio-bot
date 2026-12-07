@@ -38,7 +38,6 @@ except ImportError:
 
 # -------------------- CONFIG --------------------
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-# Keep the environment variable name you already configured.
 API_KEY = (
     os.getenv("OPENROUTER_API_KEY")
     or os.getenv("GROQ_API_KEY")
@@ -51,8 +50,6 @@ API_BASE_URL = os.getenv(
 ).rstrip("/")
 
 CHAT_MODEL = os.getenv("CHAT_MODEL", "openai/gpt-oss-120b")
-# Image generation is a separate service from the chat model.
-POLLINATIONS_API_KEY = os.getenv("POLLINATIONS_API_KEY", "").strip()
 IMAGE_MODEL = os.getenv("IMAGE_MODEL", "black-forest-labs/flux.1-schnell")
 VISION_MODEL = os.getenv(
     "VISION_MODEL",
@@ -227,7 +224,6 @@ async def get_usage(uid):
 
 
 async def consume_quota(uid, kind):
-    """Return (allowed, reason). VIP bypasses daily limits."""
     user = await get_user(uid)
     if not user:
         await update_user(uid)
@@ -260,7 +256,6 @@ async def consume_quota(uid, kind):
             await db.commit()
             return True, "free"
 
-        # Credits can be used after the daily free allowance.
         async with db.execute(
             "SELECT credits FROM users WHERE user_id=?", (uid,)
         ) as cur:
@@ -369,17 +364,14 @@ async def analyze_photo(photo_bytes, question):
         return response.json()["choices"][0]["message"]["content"]
 
 
+# -------------------- الصور (النسخة المجانية) --------------------
 async def generate_image(prompt):
-    """Generate an image through the current Pollinations image API."""
     url = (
-        "https://gen.pollinations.ai/image/"
+        "https://image.pollinations.ai/prompt/"
         + quote(prompt[:1200], safe="")
-        + "?model=" + quote(IMAGE_MODEL, safe="")
-        + "&width=1024&height=1024"
+        + "?width=1024&height=1024&nologo=true"
     )
     headers = {"Accept": "image/jpeg,image/png,image/*"}
-    if POLLINATIONS_API_KEY:
-        headers["Authorization"] = f"Bearer {POLLINATIONS_API_KEY}"
 
     async with httpx.AsyncClient(
         timeout=httpx.Timeout(180.0), follow_redirects=True
@@ -388,11 +380,6 @@ async def generate_image(prompt):
         if response.status_code >= 400:
             log.error("Image provider returned %s: %s",
                       response.status_code, response.text[:500])
-            if response.status_code in (401, 403):
-                raise RuntimeError(
-                    "خدمة الصور تحتاج مفتاح Pollinations صالحًا في "
-                    "POLLINATIONS_API_KEY. مفتاح المحادثة لا يكفي لتوليد الصور."
-                )
             raise RuntimeError(f"خدمة الصور رجعت خطأ HTTP {response.status_code}.")
         content_type = response.headers.get("content-type", "").lower()
         if not content_type.startswith("image/") or len(response.content) < 1000:
@@ -406,7 +393,6 @@ async def generate_image(prompt):
 # -------------------- HELPERS --------------------
 async def reply_long(message, text):
     text = text or "لم يصل رد."
-    # Telegram text message limit is 4096 characters.
     for start in range(0, len(text), 3900):
         await message.reply_text(text[start:start + 3900])
 
@@ -419,7 +405,6 @@ async def send_ai_result(update, answer, status, user_prompt=""):
 
     await reply_long(update.effective_message, answer)
 
-    # Preserve the real language/extension instead of sending every code file as TXT.
     blocks = re.findall(
         r"```([a-zA-Z0-9_+#.-]*)\s*\n(.*?)```", answer, re.DOTALL
     )
@@ -461,7 +446,6 @@ async def send_ai_result(update, answer, status, user_prompt=""):
 
 
 def image_prompt_from_text(text):
-    """Recognize natural-language image requests without requiring /image."""
     cleaned = (text or "").strip()
     patterns = [
         r"^(?:من فضلك\s*)?(?:ممكن\s*)?(?:اصنع|اعمل|أنشئ|انشئ|ولد|ولّد|ارسم|صمم|صمّم)\s+(?:لي\s+)?(?:صورة|صوره|رسم(?:ة)?)\s*(?:لي\s*)?[:：،-]?\s*(.*)$",
@@ -767,8 +751,6 @@ async def clear_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await clear_history(update.effective_user.id)
     await update.effective_message.reply_text("🧹 تم مسح ذاكرة محادثتك.")
-
-
 
 
 # -------------------- SUPPORT --------------------
@@ -1238,6 +1220,7 @@ async def post_init(application: Application):
         BotCommand("clear", "مسح ذاكرة المحادثة"),
         BotCommand("support", "الدعم الفني"),
         BotCommand("cancel", "إلغاء العملية"),
+        BotCommand("admin", "لوحة الإدارة"),
     ])
     log.info("AI Studio initialized")
 
@@ -1257,7 +1240,6 @@ def main():
 
     app.add_error_handler(error_handler)
 
-    # Commands
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CommandHandler("profile", profile))
@@ -1269,14 +1251,12 @@ def main():
     app.add_handler(CommandHandler("cancel", cancel_cmd))
     app.add_handler(CommandHandler("admin", admin_cmd))
 
-    # Admin commands
     app.add_handler(CommandHandler("stats", stats_cmd))
     app.add_handler(CommandHandler("give_vip", give_vip_cmd))
     app.add_handler(CommandHandler("ban", ban_cmd))
     app.add_handler(CommandHandler("unban", unban_cmd))
     app.add_handler(CommandHandler("broadcast", broadcast_cmd))
 
-    # Payments and callbacks
     app.add_handler(CallbackQueryHandler(buy_tier_callback, pattern=r"^buy_"))
     app.add_handler(CallbackQueryHandler(menu_callback, pattern=r"^menu_"))
     app.add_handler(CallbackQueryHandler(admin_reply_callback, pattern=r"^reply_\d+$"))
@@ -1284,7 +1264,6 @@ def main():
     app.add_handler(PreCheckoutQueryHandler(pre_checkout))
     app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, successful_payment))
 
-    # Incoming content
     app.add_handler(MessageHandler(filters.PHOTO & filters.ChatType.PRIVATE, handle_photo))
     app.add_handler(MessageHandler(filters.Document.ALL & filters.ChatType.PRIVATE, handle_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, process_text))
